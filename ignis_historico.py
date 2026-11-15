@@ -1,15 +1,21 @@
 """IGNIS UY Histórico v2.0 — prototipo de análisis reproducible NASA FIRMS.
 El archivo maestro se exporta y se vuelve a importar; Streamlit Cloud no ofrece persistencia local garantizada.
 """
-import io, json, zipfile, hashlib, base64
+import io, json, zipfile, hashlib, base64, os
 from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 from ignis_coincidencias import emparejar, resumir_pares
+from ignis_sensibilidad import comparar_resoluciones, diagnostico_comparabilidad
+from ignis_calidad import auditar_datos, inventario_mensual, lectura_diagnostica
+from ignis_pareo_v5 import emparejar_global, resumen_global
+from ignis_worldview import enlace_worldview
+from ignis_firms_sensor import clasificar_instrumentos
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -19,8 +25,11 @@ from reportlab.lib.pagesizes import A4
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from ignis_espacio import render_ignis_space_module
+from ignis_visual import (apply_visual_theme, render_project_home,
+                          render_control_center, render_scientific_atlas)
 
-st.set_page_config(page_title='IGNIS UY | Histórico 2000–2026',page_icon='🛰️',layout='wide',initial_sidebar_state='collapsed')
+st.set_page_config(page_title='IGNIS UY | Histórico 2000–2026',page_icon='🛰️',layout='wide',initial_sidebar_state='expanded')
 BASE=Path(__file__).resolve().parent
 REGIONES={
  'Uruguay (rectángulo aproximado)':(-35.2,-30.,-58.6,-53.),
@@ -33,6 +42,13 @@ REGIONES={
 }
 COLS=['fecha','latitude','longitude','instrumento','satellite','acq_time','frp','confidence','fuente','id_registro']
 PALETTE=['#191d49','#422b87','#7646b3','#bf3f9d','#f46b64','#ffce62']
+
+class _StoredUpload:
+    def __init__(self, name: str, payload: bytes):
+        self.name = name
+        self._payload = payload
+    def getvalue(self):
+        return self._payload
 
 st.markdown('''<style>
 .stApp {background:radial-gradient(ellipse at 88% 0%,#1b2355 0%,#0e1327 31%,#080d19 70%);color:#eef3ff}
@@ -50,7 +66,7 @@ button[data-baseweb="tab"][aria-selected="true"]{color:#b79bff!important;border-
 .kicker{color:#ab9cff;font-size:13px;text-transform:uppercase;letter-spacing:2px;font-weight:700}
  .small-note{font-size:13px;color:#aab6d5}
 .ignis-badges{display:flex;align-items:center;flex-wrap:wrap;gap:9px;margin-top:13px}
-.ignis-badge{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;color:#f4f5ff;background:rgba(31,38,93,.88);border:1px solid #7882cd;border-radius:999px;font-size:12px;font-weight:700}
+.ignis-badge{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;color:#f4f5ff;background:rgba(31,38,93,.88);border:1px solid #7882cd;border-radius:999px;font-size:12px;font-weight:700;text-decoration:none}
 .ignis-badge img{height:22px;width:22px;object-fit:contain}
 .ignis-badge.purple{background:#42318e;border-color:#9d85fc}
 [data-testid="stTabs"] [data-baseweb="tab-list"]{overflow-x:auto}
@@ -73,32 +89,28 @@ def parse_firms(blob, filename):
             if not {'latitude','longitude','acq_date'}.issubset(df):
                 errors.append(f'{name}: falta latitude, longitude o acq_date');continue
             sat=df.get('satellite',pd.Series('',index=df.index)).fillna('').astype(str).str.upper()
-            ins=df.get('instrument',pd.Series('',index=df.index)).fillna('').astype(str).str.upper()
-            low=name.lower()
-            if ins.eq('MODIS').all() or 'm-c61' in low or 'modis' in low:
-                instrument='MODIS'
-            elif ins.eq('VIIRS').all() or any(t in low for t in ('viirs','j1v','sv-c2')):
-                if sat.isin(['N20','NOAA-20','J1']).all() or any(t in low for t in ('j1v','noaa20','noaa-20')):instrument='VIIRS NOAA-20'
-                elif sat.isin(['SNPP','S-NPP','NPP']).all() or any(t in low for t in ('sv-c2','snpp','s-npp')):instrument='VIIRS S-NPP'
-                else:instrument='VIIRS (plataforma no identificada)'
-            else:
-                errors.append(f'{name}: instrumento no identificado, omitido');continue
+            instrumentos=clasificar_instrumentos(df,name)
+            sin_identificar=int(instrumentos.isna().sum())
+            if sin_identificar:
+                errors.append(f'{name}: {sin_identificar} filas sin instrumento verificable, omitidas.')
+            if instrumentos.notna().sum()==0:
+                errors.append(f'{name}: ninguna fila con MODIS/VIIRS reconocible.');continue
             out=pd.DataFrame(index=df.index)
             out['fecha']=pd.to_datetime(df.acq_date,utc=True,errors='coerce').dt.strftime('%Y-%m-%d')
             out['latitude']=pd.to_numeric(df.latitude,errors='coerce')
             out['longitude']=pd.to_numeric(df.longitude,errors='coerce')
-            out['instrumento']=instrument
+            out['instrumento']=instrumentos
             out['satellite']=sat
             out['acq_time']=df.get('acq_time',pd.Series('',index=df.index)).fillna('').astype(str).str.replace(r'\.0$','',regex=True).str.zfill(4)
             out['frp']=pd.to_numeric(df.get('frp',pd.Series(np.nan,index=df.index)),errors='coerce')
             out['confidence']=df.get('confidence',pd.Series('',index=df.index)).fillna('').astype(str)
             out['fuente']=filename+' :: '+name
-            out=out.dropna(subset=['fecha','latitude','longitude'])
+            out=out.dropna(subset=['fecha','latitude','longitude','instrumento'])
             out=out[out.latitude.between(-90,90)&out.longitude.between(-180,180)].copy()
             # Mantener identidad estable entre cargas, sin usar el nombre del ZIP.
             identity=out[['fecha','latitude','longitude','instrumento','satellite','acq_time','frp','confidence']].fillna('').astype(str).agg('|'.join,axis=1)
             out['id_registro']=identity.map(lambda t:hashlib.sha256(t.encode()).hexdigest()[:24])
-            result.append(out[COLS]);sources.append({'archivo':filename,'csv':name,'sensor':instrument,'registros_validos':len(out),'primer_dia':out.fecha.min() if len(out) else '', 'ultimo_dia':out.fecha.max() if len(out) else '', 'sha256':hashlib.sha256(raw).hexdigest()})
+            result.append(out[COLS]);sources.append({'archivo':filename,'csv':name,'sensor':', '.join(sorted(out.instrumento.unique())) if len(out) else 'Sin registros válidos','registros_validos':len(out),'primer_dia':out.fecha.min() if len(out) else '', 'ultimo_dia':out.fecha.max() if len(out) else '', 'sha256':hashlib.sha256(raw).hexdigest()})
         except Exception as e: errors.append(f'{name}: error ({type(e).__name__}: {e})')
     return (pd.concat(result,ignore_index=True) if result else pd.DataFrame(columns=COLS)),errors,sources
 
@@ -112,6 +124,62 @@ def normalizar(df):
     df=df.dropna(subset=['fecha','latitude','longitude'])
     df=df.drop_duplicates('id_registro',keep='first').reset_index(drop=True)
     return df
+
+def clave_firms():
+    try:
+        clave=str(st.secrets.get('FIRMS_MAP_KEY','')).strip()
+    except Exception:
+        clave=''
+    return clave or os.getenv('FIRMS_MAP_KEY','').strip()
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def descargar_firms(source, bbox, dias):
+    clave=clave_firms()
+    if not clave:
+        raise RuntimeError('Falta configurar FIRMS_MAP_KEY.')
+    oeste,sur,este,norte=bbox
+    base='https://firms.modaps.eosdis.nasa.gov/api/area/csv'
+    url=f'{base}/{clave}/{source}/{oeste},{sur},{este},{norte}/{int(dias)}'
+    try:
+        respuesta=requests.get(url,timeout=30)
+    except requests.RequestException as error:
+        raise RuntimeError(f'No se pudo contactar NASA FIRMS ({type(error).__name__}).') from error
+    texto=respuesta.text.strip()
+    if respuesta.status_code != 200 or texto.lower().startswith(('invalid','unauthorized')):
+        raise RuntimeError(f'NASA FIRMS rechazó la consulta ({respuesta.status_code}).')
+    if not texto:
+        return pd.DataFrame(columns=COLS)
+    try:
+        crudo=pd.read_csv(io.StringIO(texto),low_memory=False)
+    except Exception as error:
+        raise RuntimeError(f'NASA FIRMS devolvió datos ilegibles ({type(error).__name__}).') from error
+    crudo.columns=[str(columna).strip().lower() for columna in crudo.columns]
+    requeridas={'latitude','longitude','acq_date','acq_time'}
+    if not requeridas.issubset(crudo.columns):
+        raise RuntimeError('NASA FIRMS devolvió un formato inesperado.')
+    if source == 'MODIS_NRT':
+        instrumento='MODIS'
+    elif 'NOAA20' in source.upper() or 'NOAA-20' in source.upper():
+        instrumento='VIIRS NOAA-20'
+    elif 'NOAA21' in source.upper() or 'NOAA-21' in source.upper():
+        instrumento='VIIRS NOAA-21'
+    else:
+        instrumento='VIIRS S-NPP'
+    salida=pd.DataFrame(index=crudo.index)
+    salida['fecha']=pd.to_datetime(crudo['acq_date'],utc=True,errors='coerce').dt.strftime('%Y-%m-%d')
+    salida['latitude']=pd.to_numeric(crudo['latitude'],errors='coerce')
+    salida['longitude']=pd.to_numeric(crudo['longitude'],errors='coerce')
+    salida['instrumento']=instrumento
+    salida['satellite']=crudo.get('satellite',pd.Series('',index=crudo.index)).fillna('').astype(str).str.upper()
+    salida['acq_time']=crudo['acq_time'].fillna('').astype(str).str.replace(r'\.0$','',regex=True).str.zfill(4)
+    salida['frp']=pd.to_numeric(crudo.get('frp',pd.Series(np.nan,index=crudo.index)),errors='coerce')
+    salida['confidence']=crudo.get('confidence',pd.Series('',index=crudo.index)).fillna('').astype(str)
+    salida['fuente']=f'NASA FIRMS NRT :: {source}'
+    salida=salida.dropna(subset=['fecha','latitude','longitude'])
+    salida=salida[salida.latitude.between(-90,90)&salida.longitude.between(-180,180)].copy()
+    identidad=salida[['fecha','latitude','longitude','instrumento','satellite','acq_time','frp','confidence']].fillna('').astype(str).agg('|'.join,axis=1)
+    salida['id_registro']=identidad.map(lambda valor:hashlib.sha256(valor.encode()).hexdigest()[:24])
+    return normalizar(salida[COLS])
 
 @st.cache_data(show_spinner=False)
 def leer_maestro(blob):
@@ -266,29 +334,313 @@ def mapa_ignis(datos, clave='ignis_mapa'):
     st.plotly_chart(fig,use_container_width=True,key=clave)
     st.caption('Densidad relativa ilustrativa calculada a partir de los puntos FIRMS cargados. Contorno nacional de Natural Earth (escala general): no delimita departamentos ni certifica fronteras. El mapa no representa incendios confirmados, superficies quemadas ni densidad ajustada por cobertura satelital.')
 
+SATELLITE_REFERENCE = [
+    {'name':'Terra (MODIS)','instrument':'MODIS','sensor':'MODIS','orbit':'Sun-synchronous low Earth orbit','description':'Terra carries MODIS and provides morning overpasses. The orbital path shown here is illustrative and not a live ephemeris feed.','source':'NASA Earth Observing System / MODIS'},
+    {'name':'Aqua (MODIS)','instrument':'MODIS','sensor':'MODIS','orbit':'Sun-synchronous low Earth orbit','description':'Aqua provides complementary MODIS observations with an afternoon overpass. Only the display is illustrative.','source':'NASA Earth Observing System / MODIS'},
+    {'name':'Suomi-NPP (VIIRS)','instrument':'VIIRS','sensor':'VIIRS S-NPP','orbit':'Polar orbit','description':'Suomi-NPP is a VIIRS platform used for thermal anomaly detection. Positions are simulated for the interface.','source':'NASA / NOAA / VIIRS'},
+    {'name':'NOAA-20 (VIIRS)','instrument':'VIIRS','sensor':'VIIRS NOAA-20','orbit':'Polar orbit','description':'NOAA-20 carries VIIRS and is used as a separate detection stream. The orbit shown is conceptual, not real-time.','source':'NASA / NOAA / VIIRS'},
+    {'name':'NOAA-21 (VIIRS)','instrument':'VIIRS','sensor':'VIIRS NOAA-21','orbit':'Polar orbit','description':'NOAA-21 is another VIIRS observation stream. The visualization is intentionally labelled as illustrative.','source':'NASA / NOAA / VIIRS'},
+]
+
+
+def _build_simulated_satellite_path(satellite_name, steps=80):
+    phase = {'Terra (MODIS)': 0.15, 'Aqua (MODIS)': 1.85, 'Suomi-NPP (VIIRS)': 2.7, 'NOAA-20 (VIIRS)': 4.2, 'NOAA-21 (VIIRS)': 5.1}[satellite_name]
+    angles = np.linspace(0, 2 * np.pi, steps + 1)
+    lat = 50 * np.sin(angles + phase) + 5 * np.cos(angles * 2.4)
+    lon = -180 + (angles / (2 * np.pi)) * 360
+    return pd.DataFrame({'latitude': lat, 'longitude': lon})
+
+
+def render_space_tracker(datos):
+    render_ignis_space_module(datos)
+
+
+from ignis_ask import responder_ignis
+
+
+def _ask_ignis_answer(datos, question):
+    """Compatibilidad: motor estadístico transparente, sin LLM externo."""
+    return responder_ignis(datos, question)
+
+
+def render_ask_ignis(datos):
+    st.markdown(
+        '<div class="ignis-ui-kicker">Exploración de datos · Español</div>',
+        unsafe_allow_html=True,
+    )
+    st.subheader('ASK IGNIS · Asistente de análisis')
+    st.info(
+        'ASK IGNIS utiliza reglas estadísticas de Python/Pandas: '
+        'no está conectado a GPT, Gemini ni otra IA generativa. '
+        'Responde a partir de los datos cargados, sin inventar '
+        'incendios, fuentes externas o registros faltantes.'
+    )
+    if 'ignis_chat_history' not in st.session_state:
+        st.session_state['ignis_chat_history'] = []
+
+    suggestion_questions = [
+        '¿Cuántas observaciones hay en Uruguay este mes?',
+        'Compará las detecciones MODIS y VIIRS.',
+        'Mostrá la evolución histórica por año.',
+        '¿Cuáles son los valores de FRP?',
+    ]
+    st.caption('PREGUNTAS SUGERIDAS')
+    selected_question = None
+    left, right = st.columns(2, gap="small")
+    for idx, question in enumerate(suggestion_questions):
+        with (left if idx % 2 == 0 else right):
+            if st.button(question, key=f'ignis_question_{idx}', use_container_width=True):
+                selected_question = question
+
+    question_typed = st.chat_input(
+        'Preguntá en español por los registros FIRMS cargados…',
+        key='ignis_chat_input',
+    )
+    user_question = selected_question or question_typed
+    if user_question and user_question.strip():
+        st.session_state['ignis_chat_history'].append({
+            'role': 'user', 'content': user_question.strip()
+        })
+        result = _ask_ignis_answer(datos, user_question)
+        st.session_state['ignis_chat_history'].append({
+            'role': 'assistant',
+            'content': result['answer'],
+            'sources': result.get('sources', []),
+            'chart': result.get('chart'),
+        })
+
+    for message in st.session_state['ignis_chat_history']:
+        if message['role'] == 'user':
+            with st.chat_message('user'):
+                st.write(message['content'])
+        else:
+            with st.chat_message('assistant'):
+                st.write(message['content'])
+                if message.get('sources'):
+                    st.caption('Procedencia: ' + ', '.join(message['sources']))
+                chart = message.get('chart')
+                if chart is not None and not chart.empty:
+                    st.dataframe(chart, use_container_width=True, hide_index=True)
+
+    if not st.session_state['ignis_chat_history']:
+        st.caption(
+            'Empezá con una de las preguntas sugeridas o escribí la tuya. '
+            'Para consultar noticias o evidencias externas, usá '
+            '«Alertas y trazabilidad».'
+        )
+    if st.session_state['ignis_chat_history']:
+        if st.button('Limpiar conversación', key='ignis_clear_chat'):
+            st.session_state['ignis_chat_history'] = []
+            st.rerun()
+
+    st.divider()
+    st.markdown('#### ¿Querés proponer una mejora o compartir una fuente?')
+    st.caption(
+        'Enviá comentarios, noticias, reportes de errores o propuestas al '
+        'espacio de contribuciones del Team IGNIS.'
+    )
+    st.button(
+        '💬 Ir a consultas y aportes',
+        use_container_width=True,
+        key='ignis_ask_contact',
+        on_click=_ignis_navigate_to,
+        args=(NAV_PAGES[14],),
+    )
+
+
 def asset_uri(path, mime='image/png'):
     if not path.exists():return ''
     return f'data:{mime};base64,'+base64.b64encode(path.read_bytes()).decode('ascii')
 
-logo=BASE/'logo_ignis.png'
-ema=BASE/'logo_ema.png'
-nasa=BASE/'logo_nasa.png'
-header_left,header_right=st.columns([1.15,8.85],vertical_alignment='center')
-with header_left:
-    if logo.exists():st.image(str(logo),width=132)
-    else:st.write('🛰️')
-with header_right:
-    badge_ema=f'<span class="ignis-badge"><img src="{asset_uri(ema)}" alt="Escudo EMA"/> EMA</span>' if ema.exists() else ''
-    badge_nasa=f'<span class="ignis-badge"><img src="{asset_uri(nasa)}" alt="Emblema NASA"/> NASA Space Apps 2026</span>' if nasa.exists() else '<span class="ignis-badge">NASA Space Apps 2026</span>'
-    st.markdown(f'''<div class="hero"><div class="kicker">IGNIS UY · Proyecto de investigación · NASA Space Apps Challenge 2026</div><div class="hero-title">Histórico de actividad térmica</div><div class="hero-sub">Uruguay 2000–2026 · Detecciones NASA FIRMS · Comparación por instrumento</div><div class="ignis-badges"><span class="ignis-badge purple">Armonización MODIS–VIIRS (experimental)</span>{badge_nasa}{badge_ema}</div></div>''',unsafe_allow_html=True)
 
-st.info('Los registros son anomalías térmicas, no incendios confirmados. Este prototipo no proporciona alertas operativas ni mide superficies quemadas.')
-tabs=st.tabs(['📂 Carga de datos','📊 Resumen NASA por año','📚 Histórico 2000–2026','🔄 Armonización MODIS–VIIRS','🗺️ Mapa de Uruguay','⚠️ Alertas y trazabilidad','🗓️ Calendario final','📄 Informe PDF','🛰️ Monitoreo reciente','🌎 Fusión cielo–tierra'])
-with tabs[0]:
+# ===== IGNIS UY / navegación estructural (nuevo dashboard) =====
+st.markdown("""<style>
+/* El ancho y padding principal se definen en ignis_visual.apply_visual_theme. */
+/* El diseño del panel lateral vive en ignis_visual.apply_visual_theme. */
+[data-testid="stMetric"]{border-color:#3c657d!important;
+    background:linear-gradient(130deg,#132d43,#172038)!important}
+.ignis-kicker{color:#45d5e1;font-size:.74rem;letter-spacing:.12em;
+    font-weight:750;text-transform:uppercase}
+.ignis-topline{padding:.45rem 0 1.2rem;border-bottom:1px solid #2b4a61;
+    margin-bottom:1.2rem}
+.ignis-topline h1{font-size:2.1rem!important;margin:.3rem 0}
+.ignis-topline p{margin:0;color:#b7ccdf}
+</style>""",unsafe_allow_html=True)
+
+apply_visual_theme()
+
+NAV_PAGES = [
+    "✨ Inicio · Conocé IGNIS",
+    "🏠 Centro de control",
+    "📂 Carga de datos",
+    "📊 Resumen NASA por año",
+    "📚 Histórico 2000–2026",
+    "🔄 Armonización MODIS–VIIRS",
+    "🗺️ Mapa de Uruguay",
+    "⚠️ Alertas y trazabilidad",
+    "🗓️ Calendario final",
+    "📄 Informe PDF",
+    "🛰️ Monitoreo reciente",
+    "🌐 Espacio 3D y satélites",
+    "🤖 ASK IGNIS",
+    "🌎 Fusión cielo–tierra",
+    "💬 Team IGNIS · Consultas y aportes",
+]
+
+def _ignis_navigate_to(section: str) -> None:
+    """El callback corre antes de reinstanciar el widget 'ignis_nav'."""
+    st.session_state["ignis_nav"] = section
+
+
+# El archivo cargado sobrevive a los cambios de sección en Streamlit.
+combined=st.session_state.get("combined",pd.DataFrame(columns=COLS))
+if not isinstance(combined,pd.DataFrame):
+    combined=pd.DataFrame(columns=COLS)
+
+with st.sidebar:
+    # Cabecera institucional consistente con el diseño del resto de IGNIS.
+    logo_src = asset_uri(BASE / "logo_ignis.png") if (BASE / "logo_ignis.png").exists() else ""
+    logo_markup = (
+        f'<img src="{logo_src}" alt="Logo IGNIS UY" />'
+        if logo_src else '<span class="ignis-side-logo-fallback">◈</span>'
+    )
+    st.markdown(
+        f'<div class="ignis-side-brand">'
+        f'<div class="ignis-side-logo">{logo_markup}</div>'
+        '<div class="ignis-side-brand-copy">'
+        '<strong>IGNIS <span>UY</span></strong>'
+        '<small>HISTÓRICO · URUGUAY</small>'
+        '</div></div>'
+        '<div class="ignis-side-project">NASA FIRMS <span>·</span> MODIS + VIIRS</div>',
+        unsafe_allow_html=True,
+    )
+    st.markdown('<div class="ignis-side-section-title">NAVEGACIÓN</div>',
+                unsafe_allow_html=True)
+    # El botón de cada sección tiene una clave única. No dependemos de la
+    # estructura interna de st.radio ni de nth-child: se eliminan las casitas
+    # duplicadas y los controles circulares visibles.
+    st.session_state.setdefault("ignis_nav", NAV_PAGES[0])
+    if st.session_state["ignis_nav"] not in NAV_PAGES:
+        _ignis_navigate_to(NAV_PAGES[0])
+    current_section = st.session_state["ignis_nav"]
+    for i, section in enumerate(NAV_PAGES):
+        clean_label = section.split(" ", 1)[1] if " " in section else section
+        st.button(
+            clean_label,
+            key=f"ignis_nav_{i:02d}",
+            type="primary" if current_section == section else "secondary",
+            use_container_width=True,
+            on_click=_ignis_navigate_to,
+            args=(section,),
+        )
+    st.markdown('<div class="ignis-side-section-title">FILTROS DE ANÁLISIS</div>',
+                unsafe_allow_html=True)
+    if not combined.empty:
+        region = st.selectbox("Región / caso", list(REGIONES), key="sidebar_region")
+        sensors_available = sorted(combined.instrumento.dropna().astype(str).unique())
+        sensors = st.multiselect(
+            "Sensores visibles", sensors_available, default=sensors_available,
+            key="sidebar_sensores",
+        )
+        st.session_state["region"] = region
+        st.session_state["sensores"] = sensors
+        st.markdown(
+            f'<div class="ignis-side-data-status">'
+            f'<span class="ignis-side-status-dot"></span>'
+            f'{len(combined):,} registros cargados</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="ignis-side-empty">'
+            '<span class="ignis-side-status-dot"></span>'
+            'Sin archivos cargados'
+            '<small>Importá un Maestro IGNIS o ZIP/CSV desde Carga de datos.</small>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    st.markdown('<div class="ignis-side-section-title">RECURSOS OFICIALES</div>',
+                unsafe_allow_html=True)
+    st.link_button(
+        "✈️ Escuela Militar de Aeronáutica", "https://ema.fau.mil.uy/",
+        use_container_width=True,
+    )
+    st.link_button(
+        "🚀 NASA Space Apps 2026", "https://www.spaceappschallenge.org/2026/",
+        use_container_width=True,
+    )
+    st.markdown(
+        '<div class="ignis-side-footer">'
+        '<span class="ignis-side-footer-accent"></span>'
+        'Plataforma de investigación geoespacial.'
+        '<br>Los focos térmicos no son incendios confirmados.'
+        '<br>Enlaces institucionales informativos; no implican aval.'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+# El Inicio, el Centro de control y el Atlas renderizan su cabecera específica.
+if current_section not in (NAV_PAGES[0], NAV_PAGES[1], NAV_PAGES[6], NAV_PAGES[14]):
+    st.markdown(f"""<div class="ignis-topline"><div class="ignis-kicker">
+       IGNIS UY · Herramientas de investigación</div>
+       <h1>{current_section.split(' ',1)[1]}</h1>
+       </div>""", unsafe_allow_html=True)
+
+
+# A — Portada institucional con acceso a herramientas del proyecto.
+if current_section == NAV_PAGES[0]:
+    render_project_home(BASE, asset_uri, NAV_PAGES, _ignis_navigate_to)
+
+
+if current_section==NAV_PAGES[2]:
     st.subheader('Incorporación al histórico')
-    st.write('Cargá ZIP/CSV FIRMS de una o varias temporadas. Para **guardar lo acumulado entre sesiones**, descargá el **Maestro IGNIS** actualizado y volvé a importarlo la próxima vez. Los datos **no se guardan automáticamente en la nube**.')
-    master=st.file_uploader('1 · Maestro IGNIS anterior (opcional, archivo ZIP exportado por esta aplicación)',type=['zip'],key='master')
-    rawfiles=st.file_uploader('2 · Nuevos ZIP o CSV NASA FIRMS (varios simultáneamente)',type=['zip','csv'],accept_multiple_files=True,key='raws')
+    st.write('Cargá ZIP/CSV FIRMS de una o varias temporadas o consultá las detecciones NRT más recientes. Para **guardar lo acumulado entre sesiones**, descargá el **Maestro IGNIS** actualizado y volvé a importarlo la próxima vez. Los datos **no se guardan automáticamente en la nube**.')
+    st.markdown('#### Datos en vivo')
+    dias_vivos=st.slider('Últimos días disponibles',1,10,3,key='dias_firms_vivos')
+    fuentes_vivas=st.multiselect('Fuentes NASA FIRMS',[
+        ('MODIS_NRT','MODIS Aqua/Terra'),
+        ('VIIRS_SNPP_NRT','VIIRS S-NPP'),
+        ('VIIRS_NOAA20_NRT','VIIRS NOAA-20'),
+        ('VIIRS_NOAA21_NRT','VIIRS NOAA-21'),
+    ],format_func=lambda opcion:opcion[1],default=[('MODIS_NRT','MODIS Aqua/Terra'),('VIIRS_NOAA21_NRT','VIIRS NOAA-21')],key='fuentes_firms_vivas')
+    vivos=pd.DataFrame(columns=COLS)
+    if st.button('Actualizar datos en vivo de Uruguay',type='primary'):
+        consultas=[]
+        sur,norte,oeste,este=REGIONES['Uruguay (rectángulo aproximado)']
+        bbox=(oeste,sur,este,norte)
+        for source,_ in fuentes_vivas:
+            try:
+                consultas.append(descargar_firms(source,bbox,dias_vivos))
+                st.toast(f'{source}: consulta completada')
+            except Exception as error:
+                st.error(str(error))
+        if consultas:
+            vivos=normalizar(pd.concat(consultas,ignore_index=True))
+            st.session_state['ignis_firms_vivos']=vivos
+            st.success(f'Datos NRT incorporados: {len(vivos):,} detecciones.')
+    elif 'ignis_firms_vivos' in st.session_state:
+        vivos=normalizar(st.session_state['ignis_firms_vivos'])
+        st.caption(f'Última actualización NRT disponible en esta sesión: {len(vivos):,} detecciones.')
+    st.caption('La consulta NRT de FIRMS requiere una FIRMS MAP_KEY configurada en Secrets. Puede cubrir hasta 10 días; el historial completo sigue dependiendo de archivos históricos.')
+
+    st.markdown('#### Archivos históricos')
+    master_blob = st.session_state.get('ignis_master_blob')
+    raw_session = st.session_state.get('ignis_raws', [])
+
+    master = st.file_uploader('1 · Maestro IGNIS anterior (opcional, archivo ZIP exportado por esta aplicación)',type=['zip'],key='master')
+    if master is not None:
+        master_blob = master.getvalue()
+        st.session_state['ignis_master_blob'] = master_blob
+    elif master_blob is not None:
+        master = _StoredUpload('maestro_guardado.zip', master_blob)
+
+    rawfiles = st.file_uploader('2 · Nuevos ZIP o CSV NASA FIRMS (varios simultáneamente)',type=['zip','csv'],accept_multiple_files=True,key='raws')
+    if rawfiles:
+        raw_session = [(a.name, a.getvalue()) for a in rawfiles]
+        st.session_state['ignis_raws'] = raw_session
+    elif raw_session:
+        rawfiles = [_StoredUpload(name, payload) for name, payload in raw_session]
+
     base=pd.DataFrame(columns=COLS)
     if master:
         base,meta,error=leer_maestro(master.getvalue())
@@ -298,33 +650,52 @@ with tabs[0]:
     for a in (rawfiles or []):
         new,issues,sources=parse_firms(a.getvalue(),a.name)
         inputs.append(new);inventory.extend(sources);problems.extend(issues)
-    if inputs:
-        combined=normalizar(pd.concat([base]+inputs,ignore_index=True))
-    else:combined=normalizar(base)
+    entradas=[base]+inputs
+    if len(vivos):
+        entradas.append(vivos)
+    combined=normalizar(pd.concat([entrada for entrada in entradas if len(entrada)],ignore_index=True)) if any(len(entrada) for entrada in entradas) else normalizar(base)
+    st.session_state['combined'] = combined
+    st.session_state['ignis_combined'] = combined
     for problem in problems:st.warning(problem)
-    aa,bb,cc=st.columns(3)
+    aa,bb,cc,dd=st.columns(4)
     aa.metric('Registros del maestro anterior',f'{len(base):,}')
     bb.metric('Observaciones nuevas, netas',f'{max(len(combined)-len(base),0):,}')
-    cc.metric('Registros acumulados, sin duplicados',f'{len(combined):,}')
+    cc.metric('Datos NRT incorporados',f'{len(vivos):,}')
+    dd.metric('Registros acumulados, sin duplicados',f'{len(combined):,}')
     if inventory:st.dataframe(pd.DataFrame(inventory),use_container_width=True,hide_index=True)
     if len(combined):
         st.download_button('⬇️ Descargar Maestro IGNIS actualizado (guardar para la próxima sesión)',crear_maestro(combined),file_name='IGNIS_MAESTRO_HISTORICO.zip',mime='application/zip',type='primary')
         st.caption('Guarda este archivo en tu computadora. El ZIP maestro contiene observaciones normalizadas, no los ZIP NASA originales: conservá también los originales como respaldo documental.')
     else:st.info('Para comenzar, cargá uno de los archivos MODIS de 2000. También podés importar un maestro ya construido.')
 
-# Widgets outside tabs only depend on the current upload set. The corresponding results are shown within tabs.
-if 'combined' not in locals():combined=pd.DataFrame(columns=COLS)
+# Todas las páginas consumen el mismo conjunto de datos filtrados; mantener estado entre vistas.
+if 'combined' not in locals() or not isinstance(combined, pd.DataFrame):
+    combined = st.session_state.get('combined', pd.DataFrame(columns=COLS))
+if 'combined' not in st.session_state:
+    st.session_state['combined'] = combined
 if len(combined):
-    st.markdown('#### Controles compartidos de análisis')
-    c1,c2=st.columns([2,3])
-    with c1:reg=st.selectbox('Región / caso',list(REGIONES),key='region')
-    with c2:sens=st.multiselect('Familias instrumentales',sorted(combined.instrumento.dropna().unique()),default=sorted(combined.instrumento.dropna().unique()),key='sensores')
-    sample=dotar_tiempo(filtrar(combined,reg,sens))
-    years=sorted(sample.anio.dropna().astype(int).unique()) if len(sample) else []
-    selected=st.selectbox('Año a inspeccionar',years,index=len(years)-1) if years else None
-else:sample=pd.DataFrame();selected=None;reg=list(REGIONES)[0];sens=[]
+    reg = st.session_state.get('region', list(REGIONES)[0])
+    sens = st.session_state.get('sensores', sorted(combined.instrumento.dropna().unique()))
+    if not sens:
+        sens = sorted(combined.instrumento.dropna().unique())
+    sample = dotar_tiempo(filtrar(combined, reg, sens))
+    years = sorted(sample.anio.dropna().astype(int).unique()) if len(sample) else []
+    if years and st.session_state.get("ignis_selected_year") not in years:
+        st.session_state["ignis_selected_year"]=years[-1]
+    selected=st.sidebar.selectbox("Año a inspeccionar",years,key="ignis_selected_year") if years else None
+else:
+    sample = pd.DataFrame()
+    selected = None
+    reg = st.session_state.get('region', list(REGIONES)[0])
+    sens = st.session_state.get('sensores', [])
 
-with tabs[1]:
+# C — Dashboard de monitoreo con datos de la selección compartida.
+if current_section == NAV_PAGES[1]:
+    render_control_center(combined, sample, selected, BASE, mapa_ignis,
+                          NAV_PAGES, _ignis_navigate_to)
+
+
+if current_section==NAV_PAGES[3]:
     st.subheader('Resumen del año seleccionado · lo esencial del desafío NASA')
     if sample.empty:st.info('Cargá datos en la primera pestaña; elegí la región para generar el resumen.')
     else:
@@ -336,7 +707,7 @@ with tabs[1]:
         st.caption('Estos números se refieren al año calendario elegido y a los archivos suministrados. No son tasas de incendios ni datos normalizados por cobertura.')
         st.download_button('Descargar CSV del año',yr[COLS].to_csv(index=False).encode('utf-8-sig'),file_name=f'IGNIS_{selected}_registros.csv')
 
-with tabs[2]:
+if current_section==NAV_PAGES[4]:
     st.subheader('Registro histórico acumulado')
     if sample.empty:st.info('Importá el maestro o cargá ZIP de NASA FIRMS para visualizar el histórico.')
     else:
@@ -355,7 +726,7 @@ with tabs[2]:
             st.download_button('Descargar resumen por temporada',ss.to_csv(index=False).encode('utf-8-sig'),file_name='IGNIS_temporadas.csv')
         st.warning('La existencia de registros no garantiza cobertura completa. No se comparan directamente los recuentos MODIS y VIIRS ni se estima una tendencia climática validada.')
 
-with tabs[3]:
+if current_section==NAV_PAGES[5]:
     st.subheader('Armonización MODIS–VIIRS · módulo explicativo y comparativo')
     if sample.empty:st.info('Cargá datos históricos y seleccioná región, sensores y año para abrir la armonización.')
     else:
@@ -398,22 +769,152 @@ with tabs[3]:
             else: st.info('No se encontraron pares dentro de estos umbrales. Podés ampliar los parámetros sin modificar los datos.')
 
 
-with tabs[4]:
-    st.subheader('Mapa de detecciones térmicas de Uruguay')
-    if sample.empty:st.info('Cargá datos antes de abrir el mapa.')
-    else:
-        periodo=st.radio('Vista',['Todo el histórico cargado','Año seleccionado'],horizontal=True,key='vista_mapa')
-        mapped=sample if periodo=='Todo el histórico cargado' else sample[sample.anio==selected]
-        st.caption('El mapa muestra observaciones dentro del recorte seleccionado; el recorte nacional es rectangular y puede contener puntos fuera del país.')
-        if len(mapped):
-            x,y,z=st.columns(3)
-            x.metric('Observaciones mostradas',f'{len(mapped):,}')
-            y.metric('Años presentes',mapped.anio.nunique())
-            z.metric('Instrumentos presentes',mapped.instrumento.nunique())
-            mapa_ignis(mapped,'mapa_uy_historico_v32')
-        else:st.info('No hay observaciones disponibles para ese año y región.')
+        st.divider()
+        with st.expander('Laboratorio de sensibilidad espacial · 0,05° a 0,40° (exploratorio)', expanded=False):
+            st.caption(
+                'Compara la misma regla celda-día a distintas escalas usando exclusivamente '
+                'el Maestro y los filtros activos. No calibra cobertura, FRP ni probabilidad de incendio.'
+            )
+            comparabilidad = diagnostico_comparabilidad(sample)
+            ca, cb, cc = st.columns(3)
+            ca.metric('Registros válidos cargados', f"{comparabilidad['registros']:,}")
+            cb.metric('Meses importados', comparabilidad['meses_importados'])
+            cc.metric('Meses con ambas familias', comparabilidad['meses_con_ambas_familias'])
+            tabla_sensibilidad = comparar_resoluciones(sample, ano=selected)
+            st.dataframe(tabla_sensibilidad, use_container_width=True, hide_index=True)
+            st.download_button(
+                'Descargar sensibilidad de cuadrícula (CSV)',
+                tabla_sensibilidad.to_csv(index=False).encode('utf-8-sig'),
+                file_name=f'IGNIS_sensibilidad_cuadricula_{selected}.csv',
+                mime='text/csv',
+                key='ignis_sensibilidad_descarga',
+            )
+            cuentas = tabla_sensibilidad['Celdas-día con ambos'].unique()
+            if len(cuentas) > 1:
+                st.info('La cantidad de coincidencias varía según la escala: la regla es sensible al tamaño de celda.')
+            else:
+                st.info('En este recorte la cantidad de coincidencias no cambia entre las escalas probadas; esto no valida la regla ni su cobertura.')
+            st.warning(
+                'Los ceros significan ausencia de detecciones en los archivos importados, '
+                'no que el satélite haya observado sin fuego. Estas cuentas NO son una serie calibrada. '
+                'Las oportunidades de observación instrumental todavía no están verificadas.'
+            )
 
-with tabs[5]:
+
+        st.divider()
+        st.markdown('#### Auditoría científica del Maestro · calidad y disponibilidad')
+        st.caption('Este diagnóstico corresponde únicamente al recorte filtrado; los días sin detecciones importadas NO permiten inferir días observados sin fuego.')
+        audit = auditar_datos(sample)
+        aq1, aq2, aq3, aq4 = st.columns(4)
+        aq1.metric('Registros auditados', f"{audit['filas']:,}")
+        aq2.metric('Coordenadas válidas', f"{audit['coordenadas_validas']:,}")
+        aq3.metric('Hora UTC válida', f"{audit['horarios_validos']:,}")
+        aq4.metric('FRP disponible', f"{audit['frp_disponible']:,}")
+        for aviso in lectura_diagnostica(audit):
+            st.caption('• ' + aviso)
+        if selected is not None:
+            inventario = inventario_mensual(sample, int(selected))
+            with st.expander('Inventario mensual de fuentes · año seleccionado', expanded=False):
+                if inventario.empty:
+                    st.info('No hay meses importados con sensores reconocidos en este recorte.')
+                else:
+                    st.dataframe(inventario, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        'Descargar inventario (CSV)',
+                        inventario.to_csv(index=False).encode('utf-8-sig'),
+                        file_name=f'IGNIS_inventario_instrumentos_{selected}.csv',
+                        mime='text/csv',
+                        key='ignis_inventario_csv',
+                    )
+                st.warning('Días con detecciones ≠ días de cobertura instrumental verificada. Los meses sin registros no prueban ausencia de incendios.')
+        with st.expander('Pareo V5 · parejas únicas y cruce de medianoche UTC (experimental)', expanded=False):
+            st.write(
+                'A diferencia del método original por día UTC, esta alternativa permite coincidencias '
+                'a ambos lados de la medianoche y utiliza como máximo una vez cada observación '
+                'MODIS y VIIRS en el resultado completo.'
+            )
+            pkm = st.slider('Pareo V5: distancia máxima (km)', 1, 20, 5, 1, key='ignis_v5_radio')
+            pmin = st.slider('Pareo V5: diferencia temporal máxima (min)', 5, 120, 30, 5, key='ignis_v5_minutos')
+            # Impedir mostrar parejas antiguas si cambia el Maestro aunque
+            # el nuevo archivo tenga exactamente la misma cantidad de filas.
+            columnas_firma = ["fecha", "latitude", "longitude", "instrumento", "acq_time"]
+            huella_datos = int(pd.util.hash_pandas_object(
+                sample[columnas_firma].astype(str), index=False
+            ).sum())
+            firma = (str(selected), str(reg), tuple(sorted(map(str, sens))), len(sample), huella_datos, pkm, pmin)
+            if st.button('Calcular parejas únicas', key='ignis_v5_ejecutar_pareo', type='primary'):
+                try:
+                    parejas = emparejar_global(sample, ano=selected, radio_km=pkm, ventana_min=pmin)
+                    st.session_state['ignis_pareo_v5_resultado'] = {'firma': firma, 'tabla': parejas}
+                except (ValueError, TypeError) as error:
+                    st.error(f'No se pudo ejecutar el pareo V5: {error}')
+            resultado = st.session_state.get('ignis_pareo_v5_resultado')
+            if resultado and resultado['firma'] == firma:
+                parejas = resultado['tabla']
+                rp = resumen_global(parejas)
+                r1, r2, r3 = st.columns(3)
+                r1.metric('Pares únicos', rp['pares'])
+                r2.metric('Cruces de día UTC', rp['cruces_medianoche'])
+                r3.metric('Distancia mediana', f"{rp['distancia_mediana_km']:.2f} km" if rp['distancia_mediana_km'] is not None else 'Sin pares')
+                if len(parejas):
+                    st.dataframe(parejas, use_container_width=True, hide_index=True)
+                    st.download_button(
+                        'Descargar parejas V5 (CSV)',
+                        parejas.to_csv(index=False).encode('utf-8-sig'),
+                        file_name=f'IGNIS_pares_unicos_{selected}.csv',
+                        mime='text/csv',
+                        key='ignis_v5_pares_csv',
+                    )
+                else:
+                    st.info('No hay parejas que cumplan ambos umbrales con datos horarios válidos.')
+            st.caption(
+                'El emparejamiento es voraz por diferencia horaria y distancia, '
+                'no una solución de asignación global de coste mínimo. '
+                'Pares candidatos no son incendios confirmados ni FRP calibrada.'
+            )
+
+
+# B — Atlas científico con mapa dominante, filtros y análisis lateral.
+if current_section == NAV_PAGES[6]:
+    render_scientific_atlas(sample, selected, BASE, mapa_ignis, COLS,
+                            NAV_PAGES, _ignis_navigate_to)
+    if not sample.empty and selected is not None:
+        with st.expander('Verificar una observación en NASA Worldview · fecha y lugar', expanded=False):
+            st.caption('Abrí imágenes satelitales del mismo día y zona. El enlace no confirma incendios ni garantiza una imagen libre de nubes.')
+            observables = sample[sample.anio == selected].copy()
+            observables['latitud'] = pd.to_numeric(observables['latitude'], errors='coerce')
+            observables['longitud'] = pd.to_numeric(observables['longitude'], errors='coerce')
+            observables = observables[
+                observables.latitud.between(-90, 90) &
+                observables.longitud.between(-180, 180)
+            ].copy()
+            if observables.empty:
+                st.info('Sin coordenadas válidas para este año.')
+            else:
+                dias = sorted(observables['fecha'].dropna().astype(str).unique(), reverse=True)
+                dia = st.selectbox('Día UTC', dias, key='ignis_worldview_dia')
+                del_dia = observables[observables['fecha'].astype(str) == dia].sort_values('instrumento').head(500).reset_index(drop=True)
+                if len(del_dia):
+                    indice = st.selectbox(
+                        'Observación del día (máximo 500 registros mostrados)',
+                        list(range(len(del_dia))),
+                        format_func=lambda i: (
+                            f"{del_dia.iloc[i]['instrumento']} · "
+                            f"{del_dia.iloc[i]['latitud']:.4f}, {del_dia.iloc[i]['longitud']:.4f}"
+                        ),
+                        key='ignis_worldview_observacion',
+                    )
+                    observacion = del_dia.iloc[indice]
+                    try:
+                        enlace = enlace_worldview(dia, observacion.latitud, observacion.longitud)
+                        st.link_button('Abrir fecha y lugar en NASA Worldview', enlace)
+                        st.caption(f"NASA Worldview · {dia} · {observacion.latitud:.4f}, {observacion.longitud:.4f}. Activá las capas térmicas deseadas dentro de Worldview.")
+                    except (ValueError, TypeError) as error:
+                        st.warning(f'No se pudo construir el enlace de NASA Worldview: {error}')
+
+
+
+if current_section==NAV_PAGES[7]:
     st.subheader('⚠️ Panel de vigilancia histórica · señales para revisión')
     st.markdown('''<style>
     .ignis-alerta{background:linear-gradient(110deg,#511c2b,#251629);border:2px solid #ff5265;border-radius:16px;padding:20px;margin:13px 0;box-shadow:0 0 20px rgba(255,57,86,.14)}
@@ -453,27 +954,11 @@ with tabs[5]:
     st.markdown('#### Trazabilidad documental del año seleccionado')
     if selected is None:
         st.info('Seleccioná un año con registros para consultar la trazabilidad disponible.')
-    elif int(selected) != 2023:
-        st.info(f'No hay evidencia documental incorporada para el año {selected}. La biblioteca verificada actualmente corresponde a 2023; esto no prueba ausencia de incendios.')
-        st.caption('Los expedientes de 2023 permanecen conservados en biblioteca_ignis y no se atribuyen al año seleccionado.')
     else:
-        case_path=BASE/'biblioteca_ignis'/'evidencias.json'
-        if case_path.exists():
-            try:
-                evidence=json.loads(case_path.read_text(encoding='utf-8'))
-                st.markdown('##### Biblioteca documental de 2023 (independiente de la carga FIRMS)')
-                st.caption('Los datos del catálogo son referencias históricas, no detecciones extraídas de la sesión actual.')
-                options=evidence.get('casos',[])
-                if options:
-                    choice=st.selectbox('Caso documentado',range(len(options)),format_func=lambda k:options[k].get('nombre','Caso '+str(k+1)),key='evidencia_2023')
-                    case=options[choice]
-                    st.write('**Región:**',case.get('nombre','—'),'· **Fechas UTC:**',', '.join(case.get('fechas_utc',[])))
-                    st.write(case.get('resumen','Ver los reportes asociados en el documento original.'))
-                    st.json({'recuentos_guía_2023':case.get('esperados',{}),'aclaracion':'Los recuentos guía de 2023 no proceden de la carga actual.'},expanded=False)
-            except Exception as e:st.warning(f'Catálogo no disponible: {e}')
-        else:st.info('No se encuentra el catálogo documental del proyecto.')
+        from ignis_evidencias import mostrar_evidencias
+        mostrar_evidencias(combined if len(combined) else None, int(selected))
 
-with tabs[6]:
+if current_section==NAV_PAGES[8]:
     st.subheader('Calendario final de actividad térmica observada')
     if sample.empty:st.info('El calendario aparecerá al cargar datos.')
     else:
@@ -493,7 +978,7 @@ def construir_pdf(datos, ano, region, sensores):
     from ignis_informe import generar_informe_pdf
     return generar_informe_pdf(datos, ano, region, sensores, alertas_func=resumen_estacional)
 
-with tabs[7]:
+if current_section==NAV_PAGES[9]:
     st.subheader('📄 Informe PDF — año seleccionado y contexto histórico')
     st.write('Generá un informe reproducible utilizando **solamente** los datos que cargaste o recuperaste mediante el Maestro IGNIS. Incluye el recorte, el año y los sensores seleccionados, más el contexto histórico disponible.')
     if sample.empty or selected is None:
@@ -516,15 +1001,26 @@ with tabs[7]:
         st.warning('Informe exploratorio: los datos de distintas plataformas no están armonizados cuantitativamente; no corresponde interpretar el total conjunto como número de incendios.')
 
 # Consulta opcional, aislada del Maestro y sin peticiones automáticas.
-with tabs[8]:
+if current_section==NAV_PAGES[10]:
     from ignis_nrt import mostrar_monitoreo_nrt
     mostrar_monitoreo_nrt()
 
+if current_section==NAV_PAGES[11]:
+    render_space_tracker(combined)
+
+if current_section==NAV_PAGES[12]:
+    render_ask_ignis(combined)
+
 # Nueva pestaña aislada: NASA FIRMS + Bomberos/PAIF + SINAE/MIRA.
 # Utiliza el Maestro normalizado `combined` existente y no lo modifica.
-with tabs[9]:
+if current_section==NAV_PAGES[13]:
     from ignis_fusion_terrestre import mostrar_fusion_terrestre
     mostrar_fusion_terrestre(combined)
+
+if current_section == NAV_PAGES[14]:
+    from ignis_feedback import mostrar_contacto_team
+    mostrar_contacto_team()
+
 
 st.divider()
 st.caption('IGNIS UY Histórico · prototipo de investigación · entradas NASA FIRMS · evidencia documental del equipo separada · respaldo manual del maestro obligatorio.')

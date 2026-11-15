@@ -19,6 +19,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from ignis_worldview import enlace_worldview
+
 FUENTES = {
     "VIIRS NOAA-20": "VIIRS_NOAA20_NRT",
     "VIIRS NOAA-21": "VIIRS_NOAA21_NRT",
@@ -30,14 +32,23 @@ LIMITE_BYTES = 4_000_000
 
 
 def _clave_nasa():
-    """La clave se obtiene del gestor seguro de Streamlit; nunca del repositorio."""
-    try:
-        clave = str(st.secrets["NASA_FIRMS_MAP_KEY"]).strip()
+    """La clave se obtiene del gestor seguro de Streamlit; nunca del repositorio.
+
+    Acepta ambos nombres para mantener compatibilidad con la configuración
+    existente del resto del dashboard (FIRMS_MAP_KEY) y con la nueva API NRT.
+    """
+    for nombre in ("NASA_FIRMS_MAP_KEY", "FIRMS_MAP_KEY"):
+        try:
+            clave = str(st.secrets.get(nombre, "")).strip()
+            if clave:
+                return clave
+        except Exception:
+            pass
+    for nombre in ("NASA_FIRMS_MAP_KEY", "FIRMS_MAP_KEY"):
+        clave = os.environ.get(nombre, "").strip()
         if clave:
             return clave
-    except Exception:
-        pass
-    return os.environ.get("NASA_FIRMS_MAP_KEY", "").strip()
+    return ""
 
 
 @st.cache_data(ttl=900, max_entries=16, show_spinner=False)
@@ -159,7 +170,7 @@ def mostrar_monitoreo_nrt():
     st.info("NASA publica anomalías térmicas con cierta demora; no es una transmisión satelital continua ni un sistema de emergencia.")
     clave = _clave_nasa()
     if not clave:
-        st.warning("Para activar las consultas, configurá NASA_FIRMS_MAP_KEY en los Secrets de la aplicación Streamlit (no en GitHub).")
+        st.warning("Para activar las consultas, configurá NASA_FIRMS_MAP_KEY o FIRMS_MAP_KEY en los Secrets de la aplicación Streamlit (no en GitHub).")
         st.markdown("Solicitar clave gratuita: https://firms.modaps.eosdis.nasa.gov/api/map_key/")
 
     with st.form("ignis_nrt_consulta_form"):
@@ -202,6 +213,22 @@ def mostrar_monitoreo_nrt():
              datos["adquisicion_utc"].max().strftime("%d/%m %H:%M") if datos["adquisicion_utc"].notna().any() else "Sin hora")
     st.markdown("#### Ubicación de las detecciones recibidas")
     _mapa_liviano(datos)
+    # Acceso contextual a imágenes NASA, sin agregar solicitudes externas en la app.
+    visibles = datos.dropna(subset=["adquisicion_utc", "latitude", "longitude"]).copy()
+    if not visibles.empty:
+        mas_reciente = visibles.sort_values("adquisicion_utc", ascending=False).iloc[0]
+        try:
+            st.link_button(
+                "Abrir última observación en NASA Worldview",
+                enlace_worldview(
+                    mas_reciente["adquisicion_utc"],
+                    mas_reciente["latitude"],
+                    mas_reciente["longitude"],
+                ),
+            )
+            st.caption("Worldview abre fecha y área aproximadas; activá las capas satelitales de interés. No constituye verificación de incendio.")
+        except (ValueError, TypeError):
+            pass
     st.caption("Recorte aproximado rectangular: puede incluir áreas fuera de Uruguay. Puntos limitados a 1200 por fuente en el mapa; la tabla y el CSV conservan todos los registros devueltos.")
     st.markdown("#### Detecciones por fuente (no incendios únicos)")
     recuentos = datos.groupby("producto").size().reset_index(name="observaciones")
